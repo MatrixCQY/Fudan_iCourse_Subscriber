@@ -13,7 +13,7 @@ on:
         default: false
         type: boolean
       resummarize:
-        description: "Regenerate summaries (keeps transcripts and PPT text). all = every lecture of these courses; old_claude = only Claude summaries not yet in the new three-section format; retry_failed = reset failure counters of lectures without a summary so they are retried"
+        description: "Regenerate summaries (keeps transcripts and PPT text). all = every lecture of these courses; old_claude = only Claude summaries not yet in the new three-section format; non_claude = only summaries not written by Claude; retry_failed = reset failure counters of lectures without a summary so they are retried"
         required: false
         default: none
         type: choice
@@ -21,6 +21,7 @@ on:
           - none
           - all
           - old_claude
+          - non_claude
           - retry_failed
 
 permissions:
@@ -195,6 +196,8 @@ jobs:
           if scope == "old_claude":
               extra = (" AND summary_model LIKE 'claude/%'"
                        " AND summary NOT LIKE '### 【课程事项与考试信息】%'")
+          elif scope == "non_claude":
+              extra = " AND (summary_model IS NULL OR summary_model NOT LIKE 'claude/%')"
           # Only lectures with a saved transcript: they can be re-summarized
           # without touching the video. Transcripts and ppt_pages are kept.
           cur = conn.execute(
