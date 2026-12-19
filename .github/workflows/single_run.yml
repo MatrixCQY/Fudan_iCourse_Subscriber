@@ -158,138 +158,29 @@ jobs:
             fi
           fi
 
-      - name: Record database state
-        id: db-before
-        run: |
-          if [ -f data/icourse.db ]; then
-            echo "hash=$(md5sum data/icourse.db | cut -d' ' -f1)" >> $GITHUB_OUTPUT
-          else
-            echo "hash=none" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Clear summaries for re-summarization
-        if: inputs.resummarize != 'none' && hashFiles('data/icourse.db') != ''
-        env:
-          COURSE_IDS_INPUT: ${{ inputs.course_ids }}
-          RESUMMARIZE_SCOPE: ${{ inputs.resummarize }}
-        run: |
-          python - <<'PY'
-          import os, sqlite3
-          ids = [c.strip() for c in os.environ["COURSE_IDS_INPUT"].split(",") if c.strip().isdigit()]
-          if not ids:
-              print("No valid course IDs, nothing to clear.")
-              raise SystemExit(0)
-          conn = sqlite3.connect("data/icourse.db")
-          marks = ",".join("?" * len(ids))
-          scope = os.environ.get("RESUMMARIZE_SCOPE", "all")
-          if scope == "retry_failed":
-              cur = conn.execute(
-                  "UPDATE lectures SET error_msg = NULL, error_stage = NULL, error_count = 0"
-                  f" WHERE course_id IN ({marks})"
-                  " AND processed_at IS NULL AND (summary IS NULL OR summary = '')",
-                  ids,
-              )
-              conn.commit()
-              print(f"[retry_failed] Reset failure counters of {cur.rowcount} lecture(s) in {ids}")
-              raise SystemExit(0)
-          extra = ""
-          if scope == "old_claude":
-              extra = (" AND summary_model LIKE 'claude/%'"
-                       " AND summary NOT LIKE '### 【课程事项与考试信息】%'")
-          elif scope == "non_claude":
-              extra = " AND (summary_model IS NULL OR summary_model NOT LIKE 'claude/%')"
-          # Only lectures with a saved transcript: they can be re-summarized
-          # without touching the video. Transcripts and ppt_pages are kept.
-          cur = conn.execute(
-              "UPDATE lectures SET summary = NULL, summary_model = NULL,"
-              " processed_at = NULL, emailed_at = NULL, error_msg = NULL,"
-              " error_stage = NULL, error_count = 0"
-              f" WHERE course_id IN ({marks})"
-              " AND transcript IS NOT NULL AND transcript != ''" + extra,
-              ids,
-          )
-          conn.commit()
-          print(f"[{scope}] Cleared summaries of {cur.rowcount} lecture(s) with saved transcripts in {ids}")
-          PY
-
-      - name: Run
-        timeout-minutes: 350
+      - name: Retry target lecture with DeepSeek
         env:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
-          COURSE_IDS: ${{ inputs.course_ids }}
-          USE_OFFICIAL_TRANSCRIPT: ${{ inputs.use_official_transcript && '1' || '' }}
-          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
-          # Model providers (must match api_key_env / base_url_env in
-          # src/runtime/config.py). Unset secrets resolve to "" and the
-          # provider is skipped.
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          DASHSCOPE_BASE_URL: ${{ secrets.DASHSCOPE_BASE_URL }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
-        run: |
-          python -u main.py
+        run: python -u -m scripts.retry_physics_lecture
 
-      - name: Deploy database to data branch
-        if: always()
+      - name: Publish and verify encrypted database
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ ! -f data/icourse.db ]; then
-            echo "No database file, skipping."
-            exit 0
-          fi
-
-          AFTER=$(md5sum data/icourse.db | cut -d' ' -f1)
-          if [ "$AFTER" = "${{ steps.db-before.outputs.hash }}" ]; then
-            echo "Database unchanged, skipping commit."
-            exit 0
-          fi
-
-          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
-          DEPLOY_DB=data/icourse.db
-          if git rev-parse origin/data >/dev/null 2>&1 && \
-             git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
-            rm -rf data/remote_sharded
-            mkdir -p data/remote_sharded/shards
-            git show origin/data:data/icourse-index.enc > data/remote_sharded/icourse-index.enc
-            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
-            for path in $shard_paths; do
-              base=$(basename "$path")
-              git show "origin/data:$path" > "data/remote_sharded/shards/$base"
-            done
-            python scripts/db_shard.py reassemble data/remote_sharded data/remote.db
-            echo "Merging local changes into latest remote..."
-            python scripts/merge_db.py data/icourse.db data/remote.db
-            DEPLOY_DB=data/remote.db
-          fi
-
-          rm -rf data/sharded_out
-          mkdir -p data/sharded_out
-          python scripts/db_shard.py shard "$DEPLOY_DB" data/sharded_out
-
-          rm -rf /tmp/db_deploy
-          mkdir -p /tmp/db_deploy/data/shards
-          cp data/sharded_out/icourse-index.enc /tmp/db_deploy/data/
-          cp data/sharded_out/shards/*.db.gz.enc /tmp/db_deploy/data/shards/
-          cd /tmp/db_deploy
-
-          git init -q
-          git checkout -q -b data
+          python scripts/db_shard.py shard data/icourse.db "$RUNNER_TEMP/physics-out"
+          python scripts/db_shard.py reassemble "$RUNNER_TEMP/physics-out" "$RUNNER_TEMP/physics-verify.db"
+          python -m scripts.retry_physics_lecture "$RUNNER_TEMP/physics-verify.db"
+          git worktree add --detach "$RUNNER_TEMP/physics-publish" origin/data
+          cp "$RUNNER_TEMP/physics-out/icourse-index.enc" "$RUNNER_TEMP/physics-publish/data/"
+          cp "$RUNNER_TEMP/physics-out/shards/"*.db.gz.enc "$RUNNER_TEMP/physics-publish/data/shards/"
+          cd "$RUNNER_TEMP/physics-publish"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/
-          git commit -q -m "chore: update encrypted database (sharded v2)"
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
-          git push --force origin data
+          git add -- data/icourse-index.enc data/shards
+          git commit -m "chore: retry Physics B lecture from December 16"
+          git push origin HEAD:refs/heads/data
