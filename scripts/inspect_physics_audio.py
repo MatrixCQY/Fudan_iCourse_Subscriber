@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from main import Database, ICourseClient, Summarizer, Transcriber, login_with_retry
 from scripts.retry_physics_lecture import COURSE_ID, DB_PATH, RESULT_PATH, status, target
-from src.pipeline import bucketer
+from src.ai import bucketer
 from src.runtime import config
 
 MEDIA_SUFFIXES = {".mp4", ".m4a", ".aac", ".m3u8", ".mp3", ".flv", ".webm"}
