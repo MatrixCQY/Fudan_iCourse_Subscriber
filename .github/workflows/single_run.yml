@@ -158,16 +158,17 @@ jobs:
             fi
           fi
 
-      - name: Retry target lecture with DeepSeek
+      - name: Inspect recording and recover speech
         env:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
-        run: python -u -m scripts.retry_physics_lecture
+        run: python -u -m scripts.inspect_physics_audio
 
       - name: Publish and verify encrypted database
+        if: hashFiles('data/physics-retry-result.json') != ''
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
