@@ -2,19 +2,21 @@
 import json
 import re
 import subprocess
+import sys
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
 import numpy as np
 
 from main import Database, ICourseClient, Summarizer, login_with_retry
-from scripts.inspect_physics_audio import SensitiveTranscriber
+from scripts.inspect_physics_audio import SensitiveTranscriber, sources
 from scripts.retry_physics_lecture import COURSE_ID, DB_PATH, RESULT_PATH, status, target
 from src.ai import bucketer
 from src.runtime import config
 
 SUB_ID = "731072"
-FILTER = "pan=mono|c0=c1,highpass=f=90,lowpass=f=4200,dynaudnorm=f=250:g=15:p=0.9:m=100:r=0.15"
+ALTERNATE = "--alternate" in sys.argv
+FILTER = "pan=mono|c0=c1,highpass=f=90,lowpass=f=4200," + ("volume=24dB," if ALTERNATE else "") + "dynaudnorm=f=250:g=15:p=0.9:m=100:r=0.15"
 CHINESE = re.compile(r"[\u3400-\u9fff]")
 
 
@@ -47,6 +49,13 @@ def sample(client, signed, start, decoder):
     return zh(stream.result.text), round(float(rms_db), 1)
 
 
+def playback_url(client):
+    if ALTERNATE:
+        return next((url for label, url in sources(client, SUB_ID)
+                     if label == "info.video_list.1.preview_url"), None)
+    return client.get_video_url(COURSE_ID, SUB_ID)
+
+
 def main():
     if not DB_PATH.is_file():
         raise RuntimeError("Existing database is required.")
@@ -63,7 +72,7 @@ def main():
             (line["start_ms"] // 1000, line["end_ms"] // 1000, len(zh(line["text"])))
             for line in official
         ], flush=True)
-        signed = client.get_video_url(COURSE_ID, SUB_ID)
+        signed = playback_url(client)
         if not signed:
             raise RuntimeError("No published playback source.")
         playback = urlsplit(signed)
@@ -79,7 +88,7 @@ def main():
                 distinct[start] = reference
         matches = 0
         substantial = 0
-        for start, reference in distinct.items():
+        for start, reference in list(distinct.items())[::2] if ALTERNATE else distinct.items():
             text, rms = sample(client, signed, start, normalized)
             overlap = SequenceMatcher(None, reference, text, autojunk=False).find_longest_match().size
             print(f"[Speech check] t={start}s; normalized_rms_dBFS={rms}; "
@@ -90,7 +99,7 @@ def main():
             print("[Speech check] No sufficient evidence of recoverable speech in the samples.", flush=True)
             return
 
-        refreshed = client.get_video_url(COURSE_ID, SUB_ID)
+        refreshed = playback_url(client)
         if not refreshed or urlsplit(refreshed).path != playback.path:
             raise RuntimeError("The default playback source changed during the check.")
         cmd, url = command(client, refreshed)
